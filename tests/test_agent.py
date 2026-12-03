@@ -5,10 +5,15 @@ and records every request, so these tests are free, fast, and give the same
 result every time.
 """
 import json
+import logging
 from datetime import date
 from types import SimpleNamespace
 
-from pawpal_agent import TOOLS, PlanningAgent
+import pytest
+
+import pawpal_agent
+from pawpal_agent import (MAX_DESCRIPTION_CHARS, MAX_REQUEST_CHARS, MAX_TASK_MINUTES, TOOLS,
+                          PlanningAgent, setup_logging)
 from pawpal_system import Owner, Pet, Task
 
 TODAY = date(2026, 11, 5)
@@ -289,4 +294,158 @@ def test_trace_records_each_step():
     assert result.trace[0] == "Request: Add play time"
     assert any(line.startswith("Tool add_task(") and line.endswith("-> ok") for line in result.trace)
     assert "independent check passed" in result.trace[-2]
-    assert result.trace[-1] == "Finished: passed"
+    assert result.trace[-1] == "Finished: passed after 2 model turn(s), 15/60 min planned"
+
+
+# ---- guardrails -------------------------------------------------------------
+
+@pytest.mark.parametrize("request_text", ["", "   ", "x" * (MAX_REQUEST_CHARS + 1)])
+def test_empty_or_too_long_request_is_rejected_without_calling_model(request_text):
+    owner = make_owner()
+    agent, client = agent_for(owner)
+
+    result = agent.run(request_text)
+
+    assert result.status == "rejected"
+    assert client.requests == []
+    assert result.check is None
+
+
+class BrokenClient:
+    """A client whose API call always fails, e.g. no network or a bad API key."""
+
+    def __init__(self, fail_on_turn=1, *responses):
+        self.fail_on_turn = fail_on_turn
+        self.responses = list(responses)
+        self.calls = 0
+        self.messages = self
+
+    def create(self, **request):
+        self.calls += 1
+        if self.calls >= self.fail_on_turn:
+            raise ConnectionError("network is down")
+        return self.responses.pop(0)
+
+
+def test_model_failure_returns_error_result_instead_of_crashing():
+    owner = make_owner()
+    agent = PlanningAgent(owner, BrokenClient(), today=TODAY)
+
+    result = agent.run("Plan my day")
+
+    assert result.status == "error"
+    assert "couldn't be reached" in result.summary
+    assert result.model_turns == 0
+    assert result.check.passed  # the existing plan still works
+    assert "ConnectionError: network is down" in result.trace[1]
+
+
+def test_model_failure_mid_run_undoes_changes_from_that_run():
+    owner = make_owner()
+    client = BrokenClient(
+        3,
+        reply(tool_call("add_task", "t1", pet_name="Smudge", description="Play",
+                        duration_minutes=10, priority="low", time="", frequency="daily"),
+              tool_call("edit_task", "t2", pet_name="Zack", description="Feed Zack",
+                        time="07:00", priority="low")),
+        reply(tool_call("build_and_check_plan", "t3")),
+    )
+    agent = PlanningAgent(owner, client, today=TODAY)
+
+    result = agent.run("Add play time and feed Zack earlier")
+
+    assert result.status == "error"
+    assert smudge(owner).tasks == []
+    zack_task = owner.pets[0].tasks[0]
+    assert (zack_task.description, zack_task.time, zack_task.priority) == ("Feed Zack", "08:00", "high")
+
+
+def test_new_task_limit_per_request(monkeypatch):
+    monkeypatch.setattr(pawpal_agent, "MAX_NEW_TASKS_PER_RUN", 2)
+    owner = make_owner()
+    calls = [tool_call("add_task", f"t{i}", pet_name="Smudge", description=f"Play {i}",
+                       duration_minutes=5, priority="low", time="", frequency="daily")
+             for i in range(3)]
+    agent, client = agent_for(owner, reply(*calls), reply(text("Added two.")))
+
+    agent.run("Lots of play time")
+
+    results = tool_results(client.requests[1])
+    assert [r.get("is_error", False) for r in results] == [False, False, True]
+    assert "at most 2 new tasks" in results[2]["content"]
+    assert len(smudge(owner).tasks) == 2
+
+
+@pytest.mark.parametrize("tool_input, message", [
+    ({"duration_minutes": MAX_TASK_MINUTES + 1}, "between 1 and"),
+    ({"duration_minutes": 0}, "between 1 and"),
+    ({"duration_minutes": "10"}, "whole number"),
+    ({"description": "x" * (MAX_DESCRIPTION_CHARS + 1)}, "too long"),
+    ({"description": "   "}, "can't be empty"),
+])
+def test_add_task_rejects_out_of_range_values(tool_input, message):
+    owner = make_owner()
+    args = dict(pet_name="Smudge", description="Play", duration_minutes=10,
+                priority="low", time="", frequency="daily")
+    args.update(tool_input)
+    agent, client = agent_for(owner, reply(tool_call("add_task", "t1", **args)), reply(text("ok")))
+
+    agent.run("Add play time")
+
+    result = tool_results(client.requests[1])[0]
+    assert result["is_error"] is True
+    assert message in result["content"]
+    assert smudge(owner).tasks == []
+
+
+def test_edit_task_rejects_out_of_range_duration():
+    owner = make_owner()
+    agent, client = agent_for(
+        owner,
+        reply(tool_call("edit_task", "t1", pet_name="Zack", description="Feed Zack",
+                        duration_minutes=MAX_TASK_MINUTES + 1)),
+        reply(text("ok")),
+    )
+
+    agent.run("Make breakfast longer")
+
+    assert tool_results(client.requests[1])[0]["is_error"] is True
+    assert owner.pets[0].tasks[0].duration_minutes == 5
+
+
+# ---- logging ----------------------------------------------------------------
+
+def test_run_is_logged_with_run_id(caplog):
+    caplog.set_level(logging.INFO, logger="pawpal.agent")
+    owner = make_owner()
+    agent, _ = agent_for(
+        owner,
+        reply(tool_call("remove_task", "t1", pet_name="Zack", description="Bath")),
+        reply(text("No bath to cancel.")),
+    )
+
+    result = agent.run("Cancel Zack's bath")
+
+    lines = [r.getMessage() for r in caplog.records if r.name == "pawpal.agent"]
+    assert lines and all(line.startswith(f"[run {result.run_id}]") for line in lines)
+    assert any("stop_reason=tool_use, tools=remove_task" in line for line in lines)
+    warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("no open task named 'Bath'" in r.getMessage() for r in warnings)
+
+
+def test_setup_logging_writes_to_file_once(tmp_path):
+    log_file = tmp_path / "logs" / "agent.log"
+    try:
+        setup_logging(log_file)
+        setup_logging(log_file)  # calling again must not add a second handler
+        agent, _ = agent_for(make_owner(), reply(text("Nothing to change.")))
+        result = agent.run("Check my day")
+    finally:
+        for handler in list(pawpal_agent.logger.handlers):
+            if isinstance(handler, logging.FileHandler):
+                handler.close()
+                pawpal_agent.logger.removeHandler(handler)
+
+    contents = log_file.read_text(encoding="utf-8")
+    assert f"[run {result.run_id}] Request: Check my day" in contents
+    assert contents.count("Request: Check my day") == 1
