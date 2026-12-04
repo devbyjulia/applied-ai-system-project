@@ -1,19 +1,26 @@
 """Offline tests for the PawPal+ planning agent.
 
-FakeClient stands in for the Claude API: it plays back a script of responses
-and records every request, so these tests are free, fast, and give the same
-result every time.
+FakeBackend stands in for the AI model: it plays back a script of replies and
+records everything the agent sends, so these tests are free, fast, and give
+the same result every time. The Gemini tests at the bottom use a fake Gemini
+client with the real google-genai types, so they run offline too.
 """
 import json
 import logging
 from datetime import date
 from types import SimpleNamespace
 
+import httpx2
 import pytest
+from google import genai
+from google.genai import errors as genai_errors
+from google.genai import types
 
 import pawpal_agent
-from pawpal_agent import (MAX_DESCRIPTION_CHARS, MAX_REQUEST_CHARS, MAX_TASK_MINUTES, TOOLS,
-                          PlanningAgent, setup_logging)
+from pawpal_agent import (MAX_DESCRIPTION_CHARS, MAX_REQUEST_CHARS, MAX_TASK_MINUTES, MODEL,
+                          SYSTEM_PROMPT, TOOLS, AgentUnavailable, GeminiBackend, ModelTurn,
+                          PlanningAgent, ToolCall, ToolResult, create_client,
+                          describe_api_error, setup_logging)
 from pawpal_system import Owner, Pet, Task
 
 TODAY = date(2026, 11, 5)
@@ -22,38 +29,44 @@ TODAY = date(2026, 11, 5)
 # ---- fake model ---------------------------------------------------------
 
 def text(message):
-    return SimpleNamespace(type="text", text=message)
+    return message
 
 
-def tool_call(name, call_id, **tool_input):
-    return SimpleNamespace(type="tool_use", name=name, id=call_id, input=tool_input)
+def tool_call(name, call_id, **args):
+    return ToolCall(call_id, name, args)
 
 
 def reply(*blocks, stop_reason=None):
+    calls = [b for b in blocks if isinstance(b, ToolCall)]
+    words = " ".join(b for b in blocks if isinstance(b, str))
     if stop_reason is None:
-        stop_reason = "tool_use" if any(b.type == "tool_use" for b in blocks) else "end_turn"
-    return SimpleNamespace(content=list(blocks), stop_reason=stop_reason)
+        stop_reason = "tool_use" if calls else "end_turn"
+    return ModelTurn(words, calls, stop_reason)
 
 
-class FakeClient:
-    """Returns scripted responses in order and records each request."""
+class FakeBackend:
+    """Returns scripted replies in order and records everything sent to it."""
+    model = "fake-model"
 
-    def __init__(self, *responses):
-        self.responses = list(responses)
-        self.requests = []
-        self.messages = self  # so the agent can call client.messages.create(...)
+    def __init__(self, *replies):
+        self.replies = list(replies)
+        self.started = None
+        self.sends = []
 
-    def create(self, **request):
-        # Copy the message list: the agent keeps appending to the same list.
-        self.requests.append({**request, "messages": list(request["messages"])})
-        if not self.responses:
+    def start(self, system_prompt, tools):
+        self.started = (system_prompt, tools)
+
+    def send(self, text=None, tool_results=None):
+        self.sends.append({"text": text, "tool_results": tool_results})
+        if not self.replies:
             raise AssertionError("Agent asked the model for more turns than scripted")
-        return self.responses.pop(0)
+        return self.replies.pop(0)
 
 
-def tool_results(request):
-    """The tool_result blocks in the last user message of a request."""
-    return request["messages"][-1]["content"]
+def tool_results(send):
+    """The tool results in one send, as simple dicts."""
+    return [{"tool_use_id": r.call.id, "content": r.content, "is_error": r.is_error}
+            for r in send["tool_results"]]
 
 
 def make_owner(minutes=60):
@@ -65,9 +78,9 @@ def make_owner(minutes=60):
     return owner
 
 
-def agent_for(owner, *responses, **kwargs):
-    client = FakeClient(*responses)
-    return PlanningAgent(owner, client, today=TODAY, **kwargs), client
+def agent_for(owner, *replies, **kwargs):
+    backend = FakeBackend(*replies)
+    return PlanningAgent(owner, backend, today=TODAY, **kwargs), backend
 
 
 def smudge(owner):
@@ -78,7 +91,7 @@ def smudge(owner):
 
 def test_agent_adds_tasks_checks_plan_and_passes():
     owner = make_owner()
-    agent, client = agent_for(
+    agent, _ = agent_for(
         owner,
         reply(tool_call("add_task", "t1", pet_name="Smudge", description="Give Smudge meds",
                         duration_minutes=5, priority="high", time="08:30", frequency="daily")),
@@ -95,24 +108,23 @@ def test_agent_adds_tasks_checks_plan_and_passes():
     assert [t.description for t in result.check.plan] == ["Feed Zack", "Give Smudge meds"]
 
 
-def test_first_request_describes_pets_tasks_and_time_budget():
+def test_first_message_describes_pets_tasks_and_time_budget():
     owner = make_owner(minutes=45)
-    agent, client = agent_for(owner, reply(text("Nothing to change.")))
+    agent, backend = agent_for(owner, reply(text("Nothing to change.")))
 
     agent.run("Anything to do?")
 
-    first = client.requests[0]
-    prompt = first["messages"][0]["content"]
+    assert backend.started == (SYSTEM_PROMPT, TOOLS)
+    prompt = backend.sends[0]["text"]
     assert "45 minutes" in prompt
     assert "Pet: Zack (dog)" in prompt and "Feed Zack" in prompt
     assert "Pet: Smudge (cat)" in prompt
     assert "Owner's request: Anything to do?" in prompt
-    assert first["tools"] is TOOLS
 
 
 def test_check_tool_reports_the_real_scheduler_result():
     owner = make_owner()
-    agent, client = agent_for(
+    agent, backend = agent_for(
         owner,
         reply(tool_call("build_and_check_plan", "t1")),
         reply(text("Looks good.")),
@@ -120,7 +132,7 @@ def test_check_tool_reports_the_real_scheduler_result():
 
     agent.run("Check my plan")
 
-    report = json.loads(tool_results(client.requests[1])[0]["content"])
+    report = json.loads(tool_results(backend.sends[1])[0]["content"])
     assert report["passed"] is True
     assert report["minutes_used"] == 5
     assert report["plan"][0]["task"] == "Feed Zack"
@@ -151,7 +163,7 @@ def test_edit_and_remove_tools_change_existing_tasks():
 
 def test_bad_task_returns_tool_error_and_agent_corrects_it():
     owner = make_owner()
-    agent, client = agent_for(
+    agent, backend = agent_for(
         owner,
         reply(tool_call("add_task", "t1", pet_name="Smudge", description="Give Smudge meds",
                         duration_minutes=5, priority="high", time="8:30am", frequency="daily")),
@@ -162,7 +174,7 @@ def test_bad_task_returns_tool_error_and_agent_corrects_it():
 
     result = agent.run("Smudge needs meds at 8:30am")
 
-    error = tool_results(client.requests[1])[0]
+    error = tool_results(backend.sends[1])[0]
     assert error["is_error"] is True
     assert "HH:MM" in error["content"]
     assert len(smudge(owner).tasks) == 1          # the bad call added nothing
@@ -172,7 +184,7 @@ def test_bad_task_returns_tool_error_and_agent_corrects_it():
 
 def test_unknown_pet_and_missing_task_are_tool_errors_not_crashes():
     owner = make_owner()
-    agent, client = agent_for(
+    agent, backend = agent_for(
         owner,
         reply(
             tool_call("add_task", "t1", pet_name="Rex", description="Walk Rex",
@@ -185,7 +197,7 @@ def test_unknown_pet_and_missing_task_are_tool_errors_not_crashes():
 
     agent.run("Walk Rex, cancel Zack's bath")
 
-    results = tool_results(client.requests[1])
+    results = tool_results(backend.sends[1])
     assert [r["tool_use_id"] for r in results] == ["t1", "t2", "t3"]  # one result per call, in one message
     assert all(r["is_error"] for r in results)
     assert "Known pets: Zack, Smudge" in results[0]["content"]
@@ -195,7 +207,7 @@ def test_unknown_pet_and_missing_task_are_tool_errors_not_crashes():
 
 def test_adding_a_duplicate_task_is_rejected():
     owner = make_owner()
-    agent, client = agent_for(
+    agent, backend = agent_for(
         owner,
         reply(tool_call("add_task", "t1", pet_name="Zack", description="Feed Zack",
                         duration_minutes=5, priority="high", time="18:00", frequency="daily")),
@@ -204,7 +216,7 @@ def test_adding_a_duplicate_task_is_rejected():
 
     agent.run("Feed Zack")
 
-    assert tool_results(client.requests[1])[0]["is_error"] is True
+    assert tool_results(backend.sends[1])[0]["is_error"] is True
     assert len(owner.pets[0].tasks) == 1
 
 
@@ -212,7 +224,7 @@ def test_adding_a_duplicate_task_is_rejected():
 
 def test_agent_is_sent_back_when_it_finishes_with_a_conflict():
     owner = make_owner()
-    agent, client = agent_for(
+    agent, backend = agent_for(
         owner,
         reply(tool_call("add_task", "t1", pet_name="Smudge", description="Feed Smudge",
                         duration_minutes=5, priority="high", time="08:00", frequency="daily")),
@@ -224,7 +236,7 @@ def test_agent_is_sent_back_when_it_finishes_with_a_conflict():
 
     result = agent.run("Feed Smudge at 8")
 
-    pushback = client.requests[2]["messages"][-1]["content"]
+    pushback = backend.sends[2]["text"]
     assert "Conflict at 08:00" in pushback
     assert result.passed
     assert result.summary.startswith("Moved Smudge's breakfast")
@@ -233,7 +245,7 @@ def test_agent_is_sent_back_when_it_finishes_with_a_conflict():
 
 def test_skipped_high_priority_task_fails_the_check():
     owner = make_owner(minutes=10)
-    agent, client = agent_for(
+    agent, backend = agent_for(
         owner,
         reply(tool_call("add_task", "t1", pet_name="Smudge", description="Give Smudge meds",
                         duration_minutes=10, priority="high", time="09:00", frequency="daily")),
@@ -245,23 +257,23 @@ def test_skipped_high_priority_task_fails_the_check():
 
     result = agent.run("Add Smudge's meds")
 
-    assert "High priority task skipped" in client.requests[2]["messages"][-1]["content"]
+    assert "High priority task skipped" in backend.sends[2]["text"]
     assert result.passed
     assert result.check.minutes_used == 10
 
 
 def test_agent_stops_at_turn_limit_without_crashing():
     owner = make_owner()
-    clash = lambda i: reply(text(f"Done ({i})."))  # never fixes the conflict
     owner.pets[1].add_task(Task("Feed Smudge", 5, "08:00", "high"))
-    agent, client = agent_for(owner, *[clash(i) for i in range(3)], max_model_turns=3)
+    never_fixes = [reply(text(f"Done ({i}).")) for i in range(3)]
+    agent, backend = agent_for(owner, *never_fixes, max_model_turns=3)
 
     result = agent.run("Plan my day")
 
     assert result.status == "turn_limit"
     assert not result.passed
     assert result.model_turns == 3
-    assert len(client.requests) == 3
+    assert len(backend.sends) == 3
     assert result.check.conflicts == ["Conflict at 08:00 across pets: Feed Zack (Zack), Feed Smudge (Smudge)"]
 
 
@@ -277,7 +289,17 @@ def test_cut_off_turn_does_not_run_its_tools():
     result = agent.run("Add play time")
 
     assert result.status == "needs_attention"
+    assert "stopped before finishing" in result.summary
     assert smudge(owner).tasks == []
+
+
+def test_blocked_reply_gives_a_clear_summary():
+    agent, _ = agent_for(make_owner(), reply(stop_reason="refusal"))
+
+    result = agent.run("Plan my day")
+
+    assert result.status == "needs_attention"
+    assert "safety filter" in result.summary
 
 
 def test_trace_records_each_step():
@@ -302,39 +324,37 @@ def test_trace_records_each_step():
 @pytest.mark.parametrize("request_text", ["", "   ", "x" * (MAX_REQUEST_CHARS + 1)])
 def test_empty_or_too_long_request_is_rejected_without_calling_model(request_text):
     owner = make_owner()
-    agent, client = agent_for(owner)
+    agent, backend = agent_for(owner)
 
     result = agent.run(request_text)
 
     assert result.status == "rejected"
-    assert client.requests == []
+    assert backend.sends == []
     assert result.check is None
 
 
-class BrokenClient:
-    """A client whose API call always fails, e.g. no network or a bad API key."""
+class BrokenBackend(FakeBackend):
+    """A backend whose model call fails, e.g. no network or a bad API key."""
 
-    def __init__(self, fail_on_turn=1, *responses):
+    def __init__(self, fail_on_turn=1, *replies, error=None):
+        super().__init__(*replies)
         self.fail_on_turn = fail_on_turn
-        self.responses = list(responses)
-        self.calls = 0
-        self.messages = self
+        self.error = error or ConnectionError("network is down")
 
-    def create(self, **request):
-        self.calls += 1
-        if self.calls >= self.fail_on_turn:
-            raise ConnectionError("network is down")
-        return self.responses.pop(0)
+    def send(self, text=None, tool_results=None):
+        if len(self.sends) + 1 >= self.fail_on_turn:
+            raise self.error
+        return super().send(text, tool_results)
 
 
 def test_model_failure_returns_error_result_instead_of_crashing():
     owner = make_owner()
-    agent = PlanningAgent(owner, BrokenClient(), today=TODAY)
+    agent = PlanningAgent(owner, BrokenBackend(), today=TODAY)
 
     result = agent.run("Plan my day")
 
     assert result.status == "error"
-    assert "couldn't be reached" in result.summary
+    assert "No changes were made" in result.summary
     assert result.model_turns == 0
     assert result.check.passed  # the existing plan still works
     assert "ConnectionError: network is down" in result.trace[1]
@@ -342,7 +362,7 @@ def test_model_failure_returns_error_result_instead_of_crashing():
 
 def test_model_failure_mid_run_undoes_changes_from_that_run():
     owner = make_owner()
-    client = BrokenClient(
+    backend = BrokenBackend(
         3,
         reply(tool_call("add_task", "t1", pet_name="Smudge", description="Play",
                         duration_minutes=10, priority="low", time="", frequency="daily"),
@@ -350,7 +370,7 @@ def test_model_failure_mid_run_undoes_changes_from_that_run():
                         time="07:00", priority="low")),
         reply(tool_call("build_and_check_plan", "t3")),
     )
-    agent = PlanningAgent(owner, client, today=TODAY)
+    agent = PlanningAgent(owner, backend, today=TODAY)
 
     result = agent.run("Add play time and feed Zack earlier")
 
@@ -366,12 +386,12 @@ def test_new_task_limit_per_request(monkeypatch):
     calls = [tool_call("add_task", f"t{i}", pet_name="Smudge", description=f"Play {i}",
                        duration_minutes=5, priority="low", time="", frequency="daily")
              for i in range(3)]
-    agent, client = agent_for(owner, reply(*calls), reply(text("Added two.")))
+    agent, backend = agent_for(owner, reply(*calls), reply(text("Added two.")))
 
     agent.run("Lots of play time")
 
-    results = tool_results(client.requests[1])
-    assert [r.get("is_error", False) for r in results] == [False, False, True]
+    results = tool_results(backend.sends[1])
+    assert [r["is_error"] for r in results] == [False, False, True]
     assert "at most 2 new tasks" in results[2]["content"]
     assert len(smudge(owner).tasks) == 2
 
@@ -388,11 +408,11 @@ def test_add_task_rejects_out_of_range_values(tool_input, message):
     args = dict(pet_name="Smudge", description="Play", duration_minutes=10,
                 priority="low", time="", frequency="daily")
     args.update(tool_input)
-    agent, client = agent_for(owner, reply(tool_call("add_task", "t1", **args)), reply(text("ok")))
+    agent, backend = agent_for(owner, reply(tool_call("add_task", "t1", **args)), reply(text("ok")))
 
     agent.run("Add play time")
 
-    result = tool_results(client.requests[1])[0]
+    result = tool_results(backend.sends[1])[0]
     assert result["is_error"] is True
     assert message in result["content"]
     assert smudge(owner).tasks == []
@@ -400,7 +420,7 @@ def test_add_task_rejects_out_of_range_values(tool_input, message):
 
 def test_edit_task_rejects_out_of_range_duration():
     owner = make_owner()
-    agent, client = agent_for(
+    agent, backend = agent_for(
         owner,
         reply(tool_call("edit_task", "t1", pet_name="Zack", description="Feed Zack",
                         duration_minutes=MAX_TASK_MINUTES + 1)),
@@ -409,7 +429,7 @@ def test_edit_task_rejects_out_of_range_duration():
 
     agent.run("Make breakfast longer")
 
-    assert tool_results(client.requests[1])[0]["is_error"] is True
+    assert tool_results(backend.sends[1])[0]["is_error"] is True
     assert owner.pets[0].tasks[0].duration_minutes == 5
 
 
@@ -428,7 +448,8 @@ def test_run_is_logged_with_run_id(caplog):
 
     lines = [r.getMessage() for r in caplog.records if r.name == "pawpal.agent"]
     assert lines and all(line.startswith(f"[run {result.run_id}]") for line in lines)
-    assert any("stop_reason=tool_use, tools=remove_task" in line for line in lines)
+    assert any("Model: fake-model" in line for line in lines)
+    assert any("stop=tool_use, tools=remove_task" in line for line in lines)
     warnings = [r for r in caplog.records if r.levelno == logging.WARNING]
     assert any("no open task named 'Bath'" in r.getMessage() for r in warnings)
 
@@ -449,3 +470,194 @@ def test_setup_logging_writes_to_file_once(tmp_path):
     contents = log_file.read_text(encoding="utf-8")
     assert f"[run {result.run_id}] Request: Check my day" in contents
     assert contents.count("Request: Check my day") == 1
+
+
+# ---- connecting to Gemini ----------------------------------------------------
+
+@pytest.fixture
+def no_api_key(monkeypatch):
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+
+
+def test_create_client_without_key_raises_agent_unavailable(no_api_key):
+    with pytest.raises(AgentUnavailable, match="No Gemini API key"):
+        create_client(env_file=None)
+
+
+def test_create_client_treats_blank_key_as_missing(no_api_key, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "   ")
+    with pytest.raises(AgentUnavailable):
+        create_client(env_file=None)
+
+
+@pytest.mark.parametrize("var", ["GEMINI_API_KEY", "GOOGLE_API_KEY"])
+def test_create_client_accepts_either_key_name(no_api_key, monkeypatch, var):
+    monkeypatch.setenv(var, "test-key")
+    assert isinstance(create_client(env_file=None), genai.Client)
+
+
+def test_create_client_reads_key_from_env_file(no_api_key, tmp_path):
+    env_file = tmp_path / ".env"
+    env_file.write_text("GEMINI_API_KEY=test-key\n", encoding="utf-8")
+
+    assert isinstance(create_client(env_file=env_file), genai.Client)
+
+
+def gemini_response(*parts, finish="STOP", block_reason=None):
+    """A real google-genai response object, as the SDK would return it."""
+    data = {"usage_metadata": {"prompt_token_count": 900, "candidates_token_count": 40}}
+    if block_reason:
+        data["prompt_feedback"] = {"block_reason": block_reason}
+    else:
+        data["candidates"] = [{"content": {"role": "model", "parts": list(parts)},
+                               "finish_reason": finish}]
+    return types.GenerateContentResponse.model_validate(data)
+
+
+class FakeGeminiClient:
+    """Stands in for genai.Client: records generate_content calls, returns scripted responses."""
+
+    def __init__(self, *responses):
+        self.responses = list(responses)
+        self.calls = []
+        self.models = self
+
+    def generate_content(self, *, model, contents, config):
+        self.calls.append({"model": model, "contents": list(contents), "config": config})
+        return self.responses.pop(0)
+
+
+def test_gemini_backend_builds_tools_and_config(monkeypatch):
+    monkeypatch.delenv("PAWPAL_MODEL", raising=False)
+    backend = GeminiBackend(FakeGeminiClient())
+    backend.start(SYSTEM_PROMPT, TOOLS)
+
+    declarations = backend.config.tools[0].function_declarations
+    assert backend.model == MODEL
+    assert [d.name for d in declarations] == [t["name"] for t in TOOLS]
+    assert declarations[0].parameters_json_schema["required"][0] == "pet_name"
+    assert declarations[3].parameters_json_schema is None  # build_and_check_plan takes no input
+    assert backend.config.system_instruction == SYSTEM_PROMPT
+    assert backend.config.automatic_function_calling.disable is True
+
+
+def test_pawpal_model_env_var_overrides_default(monkeypatch):
+    monkeypatch.setenv("PAWPAL_MODEL", "gemini-3.6-flash")
+    assert GeminiBackend(FakeGeminiClient()).model == "gemini-3.6-flash"
+
+
+def test_gemini_backend_round_trip_keeps_thought_signature():
+    signed_call = {
+        "function_call": {"name": "add_task", "args": {
+            "pet_name": "Smudge", "description": "Play", "duration_minutes": 10.0,
+            "priority": "low", "time": "", "frequency": "daily"}},
+        "thought_signature": "c2lnbmF0dXJl",
+    }
+    client = FakeGeminiClient(
+        gemini_response({"text": "thinking...", "thought": True}, signed_call),
+        gemini_response({"text": "Added play time."}),
+    )
+    backend = GeminiBackend(client, model="gemini-test")
+    backend.start(SYSTEM_PROMPT, TOOLS)
+
+    first = backend.send(text="Add play time")
+    assert first.stop == "tool_use"
+    assert first.text == ""                         # thought text isn't shown to the owner
+    assert (first.input_tokens, first.output_tokens) == (900, 40)
+    call = first.tool_calls[0]
+    assert call.name == "add_task"
+    assert call.args["duration_minutes"] == 10 and isinstance(call.args["duration_minutes"], int)
+
+    second = backend.send(tool_results=[ToolResult(call, "Added 'Play' for Smudge.")])
+    assert (second.stop, second.text) == ("end_turn", "Added play time.")
+
+    history = client.calls[1]["contents"]
+    assert [c.role for c in history] == ["user", "model", "user"]
+    assert history[1].parts[1].thought_signature == b"signature"  # sent back unchanged
+    response_part = history[2].parts[0].function_response
+    assert response_part.name == "add_task"
+    assert response_part.response == {"result": "Added 'Play' for Smudge."}
+    assert response_part.id is None                 # Gemini gave no id, so we send none
+
+
+def test_gemini_backend_sends_errors_and_echoes_call_ids():
+    client = FakeGeminiClient(
+        gemini_response({"function_call": {"id": "fc_1", "name": "remove_task",
+                                           "args": {"pet_name": "Zack", "description": "Bath"}}}),
+        gemini_response({"text": "No bath to cancel."}),
+    )
+    backend = GeminiBackend(client, model="gemini-test")
+    backend.start(SYSTEM_PROMPT, TOOLS)
+
+    call = backend.send(text="Cancel the bath").tool_calls[0]
+    backend.send(tool_results=[ToolResult(call, "Error: no such task", is_error=True)])
+
+    response_part = client.calls[1]["contents"][2].parts[0].function_response
+    assert response_part.id == "fc_1"
+    assert response_part.response == {"error": "Error: no such task"}
+
+
+@pytest.mark.parametrize("response, stop", [
+    (gemini_response({"text": "Too long"}, finish="MAX_TOKENS"), "max_tokens"),
+    (gemini_response({"text": ""}, finish="SAFETY"), "refusal"),
+    (gemini_response(block_reason="PROHIBITED_CONTENT"), "refusal"),
+    (gemini_response({"text": ""}, finish="MALFORMED_FUNCTION_CALL"), "other"),
+])
+def test_gemini_backend_maps_finish_reasons(response, stop):
+    backend = GeminiBackend(FakeGeminiClient(response), model="gemini-test")
+    backend.start(SYSTEM_PROMPT, TOOLS)
+
+    assert backend.send(text="hi").stop == stop
+
+
+def test_agent_runs_end_to_end_on_gemini_backend():
+    owner = make_owner()
+    client = FakeGeminiClient(
+        gemini_response({"function_call": {"name": "add_task", "args": {
+            "pet_name": "Smudge", "description": "Give Smudge meds", "duration_minutes": 2,
+            "priority": "high", "time": "08:30", "frequency": "daily"}}}),
+        gemini_response({"function_call": {"name": "build_and_check_plan", "args": {}}}),
+        gemini_response({"text": "Added Smudge's meds at 08:30."}),
+    )
+    agent = PlanningAgent(owner, GeminiBackend(client, model="gemini-test"), today=TODAY)
+
+    result = agent.run("Smudge needs meds at 8:30")
+
+    assert result.passed
+    assert result.summary == "Added Smudge's meds at 08:30."
+    assert smudge(owner).tasks[0].duration_minutes == 2
+    check = json.loads(client.calls[2]["contents"][-1].parts[0].function_response.response["result"])
+    assert check["passed"] is True
+
+
+def client_error(code, message, status="ERROR"):
+    return genai_errors.ClientError(code, {"error": {"code": code, "message": message, "status": status}})
+
+
+REQUEST = httpx2.Request("POST", "https://generativelanguage.googleapis.com/")
+
+
+@pytest.mark.parametrize("exc, expected", [
+    (client_error(400, "API key not valid. Please pass a valid API key.", "INVALID_ARGUMENT"),
+     "rejected the API key"),
+    (client_error(403, "Permission denied", "PERMISSION_DENIED"), "isn't allowed"),
+    (client_error(404, "models/x is not found", "NOT_FOUND"), "PAWPAL_MODEL"),
+    (client_error(429, "Resource has been exhausted", "RESOURCE_EXHAUSTED"), "free-tier quota"),
+    (genai_errors.ServerError(503, {"error": {"code": 503, "message": "overloaded"}}), "having trouble"),
+    (httpx2.ReadTimeout("timed out", request=REQUEST), "took too long"),
+    (httpx2.ConnectError("refused", request=REQUEST), "internet connection"),
+    (ValueError("No API key was provided."), "No Gemini API key"),
+    (RuntimeError("something odd"), "logs/pawpal_agent.log"),
+])
+def test_describe_api_error(exc, expected):
+    assert expected in describe_api_error(exc)
+
+
+def test_quota_error_during_run_reports_friendly_message():
+    backend = BrokenBackend(error=client_error(429, "Resource has been exhausted"))
+
+    result = PlanningAgent(make_owner(), backend, today=TODAY).run("Plan my day")
+
+    assert result.status == "error"
+    assert result.summary.startswith("You've hit Gemini's rate limit")
