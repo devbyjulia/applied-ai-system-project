@@ -1,5 +1,5 @@
 classDiagram
-    %% Final UML for PawPal+, matching pawpal_system.py.
+    %% Final UML for PawPal+, matching pawpal_system.py and pawpal_agent.py.
 
     class Owner {
         +str name
@@ -65,3 +65,89 @@ classDiagram
     Scheduler ..> Rules : sorts by priority rank
 
     note for Scheduler "generate_plan: pick due tasks by priority to fit\navailable_minutes, then order the plan by time.\ndetect_conflicts warns on shared start times, never raises."
+
+    %% ---- AI planner, in pawpal_agent.py ----
+
+    class PlanningAgent {
+        +Owner owner
+        +backend
+        +int max_model_turns = 6
+        +date|None today
+        +list~str~ trace
+        +str run_id
+        +run(request: str) AgentResult
+        +check_plan() PlanCheck
+        +describe_owner() str
+        +tool_add_task(...) str
+        +tool_edit_task(...) str
+        +tool_remove_task(...) str
+        +tool_build_and_check_plan() str
+    }
+
+    class GeminiBackend {
+        +client
+        +list~str~ models
+        +str model
+        +list history
+        +start(system_prompt: str, tools: list) None
+        +send(text: str|None, tool_results: list~ToolResult~|None) ModelTurn
+        +is_temporary_error(exc) bool
+        +fall_back() bool
+    }
+
+    class ModelTurn {
+        <<dataclass>>
+        +str text
+        +list~ToolCall~ tool_calls
+        +str stop
+        +str detail
+    }
+
+    class ToolCall {
+        <<dataclass>>
+        +str id
+        +str name
+        +dict args
+    }
+
+    class ToolResult {
+        <<dataclass>>
+        +ToolCall call
+        +str content
+        +bool is_error
+    }
+
+    class PlanCheck {
+        <<dataclass>>
+        +list~Task~ plan
+        +list~Task~ skipped
+        +list~str~ conflicts
+        +int minutes_used
+        +int available_minutes
+        +problems() list~str~
+        +passed() bool
+    }
+
+    class AgentResult {
+        <<dataclass>>
+        +str status
+        +str summary
+        +PlanCheck|None check
+        +int model_turns
+        +list~str~ trace
+        +str run_id
+        +str model
+    }
+
+    PlanningAgent --> "1" Owner : changes tasks of
+    PlanningAgent ..> Scheduler : check_plan() runs
+    PlanningAgent --> "1" GeminiBackend : start / send
+    PlanningAgent ..> PlanCheck : creates
+    PlanningAgent ..> AgentResult : returns
+    GeminiBackend ..> ModelTurn : returns
+    ModelTurn *-- "0..*" ToolCall
+    ToolResult --> ToolCall
+    PlanningAgent ..> ToolResult : runs ToolCall into
+    AgentResult *-- "0..1" PlanCheck
+
+    note for PlanningAgent "run: send the household + request, run each\ntool call, and when the model says it's done,\nre-run the scheduler check itself. Fails are sent\nback (max 6 turns). Overloaded model: undo and\nstart over on GeminiBackend's fallback model."
