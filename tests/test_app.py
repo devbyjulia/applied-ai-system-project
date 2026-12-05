@@ -272,3 +272,56 @@ def test_edit_task_with_no_changes_says_so(start_app):
     at.run()
 
     assert "Nothing changed." in all_text(at.info)
+
+
+# ---- due dates in the task table ----------------------------------------------
+
+def tasks_table(at):
+    return at.table[0].value
+
+
+def test_task_table_shows_due_dates_soonest_first(start_app):
+    from datetime import date, timedelta
+    today = date.today()
+    owner = make_owner()                                   # Feed Zack: no due date, so due today
+    zack = owner.pets[0]
+    zack.add_task(Task("Bath Zack", 20, "07:00", frequency="weekly",
+                       due_date=today + timedelta(days=6)))
+    zack.add_task(Task("Zack's flea meds", 2, "09:00", "high",
+                       due_date=today - timedelta(days=2)))
+    brush = Task("Brush Zack", 10, "06:00")
+    zack.add_task(brush)
+    brush.mark_complete(on=today)
+    at = start_app(owner, error=AgentUnavailable("No key"))
+
+    table = tasks_table(at)
+    assert table["Task"].tolist() == ["Zack's flea meds", "Feed Zack", "Bath Zack", "Brush Zack"]
+    assert table["Due"].tolist() == [
+        f"Overdue ({today - timedelta(days=2):%a %b %d})",
+        "Today",
+        f"{today + timedelta(days=6):%a %b %d}",
+        "—",
+    ]
+    assert table["Status"].tolist() == ["⏳ Pending"] * 3 + [f"✅ Done {today:%a %b %d}"]
+
+
+def test_completed_tasks_keep_their_next_due_date_visible(start_app):
+    """Completing several tasks no longer hides earlier next-due dates."""
+    from datetime import date, timedelta
+    tomorrow = date.today() + timedelta(days=1)
+    owner = make_owner()
+    owner.pets[1].add_task(Task("Feed Smudge", 3, "09:00", "high"))
+    at = start_app(owner, error=AgentUnavailable("No key"))
+
+    for _ in range(2):                                     # complete both tasks, one after another
+        selectbox(at, "Which task did you finish?").select_index(0)
+        at.run()
+        button(at, "✅ Mark complete").click()
+        at.run()
+
+    table = tasks_table(at)
+    rows = list(zip(table["Task"], table["Due"], table["Status"]))
+    next_due = f"{tomorrow:%a %b %d}"
+    assert ("Feed Zack", next_due, "⏳ Pending") in rows
+    assert ("Feed Smudge", next_due, "⏳ Pending") in rows
+    assert sum(status.startswith("✅ Done") for _, _, status in rows) == 2

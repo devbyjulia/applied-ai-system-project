@@ -357,7 +357,7 @@ def test_model_failure_returns_error_result_instead_of_crashing():
     assert "No changes were made" in result.summary
     assert result.model_turns == 0
     assert result.check.passed  # the existing plan still works
-    assert "ConnectionError: network is down" in result.trace[1]
+    assert "Turn 1: model call failed: ConnectionError: network is down" in result.trace
 
 
 def test_model_failure_mid_run_undoes_changes_from_that_run():
@@ -644,7 +644,9 @@ REQUEST = httpx2.Request("POST", "https://generativelanguage.googleapis.com/")
     (client_error(403, "Permission denied", "PERMISSION_DENIED"), "isn't allowed"),
     (client_error(404, "models/x is not found", "NOT_FOUND"), "PAWPAL_MODEL"),
     (client_error(429, "Resource has been exhausted", "RESOURCE_EXHAUSTED"), "free-tier quota"),
-    (genai_errors.ServerError(503, {"error": {"code": 503, "message": "overloaded"}}), "having trouble"),
+    (genai_errors.ServerError(503, {"error": {"code": 503, "message": "overloaded", "status": "UNAVAILABLE"}}),
+     "high demand"),
+    (genai_errors.ServerError(500, {"error": {"code": 500, "message": "internal"}}), "having trouble"),
     (httpx2.ReadTimeout("timed out", request=REQUEST), "took too long"),
     (httpx2.ConnectError("refused", request=REQUEST), "internet connection"),
     (ValueError("No API key was provided."), "No Gemini API key"),
@@ -661,3 +663,146 @@ def test_quota_error_during_run_reports_friendly_message():
 
     assert result.status == "error"
     assert result.summary.startswith("You've hit Gemini's rate limit")
+
+
+# ---- falling back when a model is overloaded ----------------------------------
+
+def overloaded():
+    return genai_errors.ServerError(
+        503, {"error": {"code": 503, "message": "The model is overloaded.", "status": "UNAVAILABLE"}})
+
+
+class OverloadedBackend(FakeBackend):
+    """Like GeminiBackend: a list of models, and the first one is overloaded."""
+
+    def __init__(self, *replies, fail_after=0, models=("model-a", "model-b")):
+        super().__init__(*replies)
+        self.models = list(models)
+        self.model = self.models[0]
+        self.fail_after = fail_after   # sends that succeed on model-a before it fails
+        self.starts = []
+
+    is_temporary_error = GeminiBackend.is_temporary_error
+    fall_back = GeminiBackend.fall_back
+
+    def start(self, system_prompt, tools):
+        super().start(system_prompt, tools)
+        self.starts.append(self.model)
+
+    def send(self, text=None, tool_results=None):
+        if self.model == "model-a" and len(self.sends) >= self.fail_after:
+            raise overloaded()
+        return super().send(text, tool_results)
+
+
+def test_overloaded_model_falls_back_and_starts_over():
+    owner = make_owner()
+    backend = OverloadedBackend(
+        # model-a adds a task, then becomes overloaded on its next turn
+        reply(tool_call("add_task", "t1", pet_name="Smudge", description="Play",
+                        duration_minutes=10, priority="low", time="", frequency="daily")),
+        # model-b starts the request over from scratch
+        reply(tool_call("add_task", "t2", pet_name="Smudge", description="Play",
+                        duration_minutes=10, priority="low", time="", frequency="daily")),
+        reply(text("Added play time.")),
+        fail_after=1,
+    )
+    agent = PlanningAgent(owner, backend, today=TODAY)
+
+    result = agent.run("Add play time")
+
+    assert result.passed
+    assert result.model == "model-b"
+    assert backend.starts == ["model-a", "model-b"]
+    assert [t.description for t in smudge(owner).tasks] == ["Play"]  # model-a's add was undone
+    assert backend.sends[1]["text"].endswith("Owner's request: Add play time")  # fresh start
+    assert any("model-a is unavailable (Gemini is in high demand" in line for line in result.trace)
+
+
+def test_error_when_every_model_is_overloaded():
+    class AlwaysOverloaded(OverloadedBackend):
+        def send(self, text=None, tool_results=None):
+            raise overloaded()
+
+    owner = make_owner()
+    backend = AlwaysOverloaded()
+    result = PlanningAgent(owner, backend, today=TODAY).run("Plan my day")
+
+    assert result.status == "error"
+    assert backend.starts == ["model-a", "model-b"]
+    assert result.summary.startswith("Gemini is in high demand right now")
+    assert [t.description for t in owner.get_all_tasks()] == ["Feed Zack"]
+
+
+def test_non_temporary_error_does_not_fall_back():
+    class BadKey(OverloadedBackend):
+        def send(self, text=None, tool_results=None):
+            raise client_error(400, "API key not valid.", "INVALID_ARGUMENT")
+
+    backend = BadKey()
+    result = PlanningAgent(make_owner(), backend, today=TODAY).run("Plan my day")
+
+    assert result.status == "error"
+    assert backend.starts == ["model-a"]
+    assert "rejected the API key" in result.summary
+
+
+def test_gemini_backend_model_list_and_fallback(monkeypatch):
+    monkeypatch.delenv("PAWPAL_MODEL", raising=False)
+    monkeypatch.delenv("PAWPAL_FALLBACK_MODELS", raising=False)
+    backend = GeminiBackend(FakeGeminiClient())
+
+    assert backend.models == ["gemini-3.8-flash", "gemini-3.6-flash"]  # primary not repeated
+    assert backend.fall_back() is True and backend.model == "gemini-3.6-flash"
+    assert backend.fall_back() is False and backend.model == "gemini-3.6-flash"
+
+
+def test_fallback_models_come_from_env(monkeypatch):
+    monkeypatch.setenv("PAWPAL_MODEL", "gemini-3.6-flash")
+    monkeypatch.setenv("PAWPAL_FALLBACK_MODELS", " gemini-x , gemini-3.6-flash,gemini-y ")
+    assert GeminiBackend(FakeGeminiClient()).models == ["gemini-3.6-flash", "gemini-x", "gemini-y"]
+
+
+@pytest.mark.parametrize("exc, temporary", [
+    (overloaded(), True),
+    (client_error(429, "Resource has been exhausted", "RESOURCE_EXHAUSTED"), True),
+    (genai_errors.ServerError(500, {"error": {"code": 500, "message": "internal"}}), True),
+    (client_error(400, "API key not valid.", "INVALID_ARGUMENT"), False),
+    (client_error(404, "not found", "NOT_FOUND"), False),
+    (ConnectionError("down"), False),
+])
+def test_which_errors_are_temporary(exc, temporary):
+    assert GeminiBackend(FakeGeminiClient(), model="m").is_temporary_error(exc) is temporary
+
+
+def test_client_waits_longer_between_retries(no_api_key, monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "test-key")
+    client = create_client(env_file=None)
+    retry = client._api_client._http_options.retry_options
+    assert (retry.attempts, retry.initial_delay, retry.max_delay) == (3, 2.0, 10.0)
+
+
+# ---- due dates in what the model sees ------------------------------------------
+
+def test_prompt_says_when_each_task_is_due():
+    from datetime import timedelta
+    owner = make_owner()
+    zack = owner.pets[0]
+    zack.add_task(Task("Bath Zack", 20, frequency="weekly", due_date=TODAY + timedelta(days=6)))
+    zack.add_task(Task("Zack's flea meds", 2, priority="high", due_date=TODAY - timedelta(days=2)))
+    done = Task("Brush Zack", 10)
+    zack.add_task(done)
+    done.mark_complete(on=TODAY)
+    agent, backend = agent_for(owner, reply(text("Nothing to change.")))
+
+    agent.run("Anything to do?")
+
+    prompt = backend.sends[0]["text"]
+    assert f"Today: {TODAY:%A %B %d, %Y}" in prompt
+    assert "Feed Zack: 5 min, high priority, 08:00, daily, due today" in prompt
+    later = TODAY + timedelta(days=6)
+    assert f"Bath Zack: 20 min, medium priority, anytime, weekly, next due {later:%A %B %d, %Y} (not in today's plan)" in prompt
+    earlier = TODAY - timedelta(days=2)
+    assert f"overdue since {earlier:%A %B %d, %Y} (due today)" in prompt
+    assert "Brush Zack" not in prompt          # completed tasks aren't listed
+    assert "left out of the plan is expected" in backend.started[0]

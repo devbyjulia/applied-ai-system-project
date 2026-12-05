@@ -1,3 +1,5 @@
+from datetime import date
+
 import streamlit as st
 from pawpal_system import Owner, Task, Pet, Scheduler
 from pawpal_agent import (MAX_REQUEST_CHARS, AgentResult, AgentUnavailable, PlanningAgent,
@@ -19,11 +21,41 @@ AI_STATUS = {
 }
 
 
+DATE_FORMAT = "%a %b %d"   # e.g. "Thu Dec 10"
+
+
+def due_label(task: Task, today: date | None = None) -> str:
+    """When an open task is due: 'Today', 'Overdue (Mon Nov 30)', or a future date."""
+    if task.completed:
+        return "—"
+    today = today or date.today()
+    if task.due_date is None or task.due_date == today:
+        return "Today"
+    if task.due_date < today:
+        return f"Overdue ({task.due_date:{DATE_FORMAT}})"
+    return f"{task.due_date:{DATE_FORMAT}}"
+
+
+def status_label(task: Task) -> str:
+    if not task.completed:
+        return "⏳ Pending"
+    if task.last_completed is None:
+        return "✅ Done"
+    return f"✅ Done {task.last_completed:{DATE_FORMAT}}"
+
+
+def by_due_date(tasks: list[Task], today: date | None = None) -> list[Task]:
+    """Open tasks first, soonest due first (overdue on top), then by start time."""
+    today = today or date.today()
+    return sorted(tasks, key=lambda t: (t.completed, t.due_date or today, t.time or "99:99"))
+
+
 def task_rows(tasks: list[Task], show_status: bool = False) -> list[dict]:
     """Turn tasks into readable table rows."""
     rows = []
     for t in tasks:
-        row = {
+        row = {"Due": due_label(t)} if show_status else {}
+        row |= {
             "Time": t.time or "Anytime",
             "Pet": t.pet_name,
             "Task": t.description,
@@ -32,7 +64,7 @@ def task_rows(tasks: list[Task], show_status: bool = False) -> list[dict]:
             "Repeats": t.frequency,
         }
         if show_status:
-            row["Status"] = "✅ Done" if t.completed else "⏳ Pending"
+            row["Status"] = status_label(t)
         rows.append(row)
     return rows
 
@@ -152,8 +184,8 @@ def show_ai_result(result: AgentResult) -> None:
     if result.check is not None and result.check.problems:
         st.markdown("**Still needs fixing:**\n" + "\n".join(f"- {p}" for p in result.check.problems))
     with st.expander("🔍 How the AI built this plan"):
-        st.caption(f"Run {result.run_id} · {result.model_turns} model turn(s) · "
-                   "full details in logs/pawpal_agent.log")
+        st.caption(f"Run {result.run_id} · {result.model or 'unknown model'} · "
+                   f"{result.model_turns} model turn(s) · full details in logs/pawpal_agent.log")
         st.code("\n".join(result.trace), language=None)
 
 st.title("🐾 PawPal+")
@@ -299,7 +331,7 @@ else:
             completed={"All": None, "Pending": False, "Done": True}[status_filter],
         )
         if filtered_tasks:
-            st.table(task_rows(scheduler.sort_by_time(filtered_tasks), show_status=True))
+            st.table(task_rows(by_due_date(filtered_tasks), show_status=True))
         else:
             st.info("No tasks match these filters.")
 
@@ -321,7 +353,7 @@ else:
                 st.session_state.flash = (
                     f"Nice! '{to_complete.description}' for {done_pet.name} is done. "
                     f"Next {next_task.frequency} occurrence is due "
-                    f"{next_task.due_date:%a %b %d}."
+                    f"{next_task.due_date:{DATE_FORMAT}}."
                 )
                 st.rerun()  # refresh the tables so the task shows as Done
         else:

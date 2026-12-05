@@ -41,10 +41,19 @@ from typing import Any
 from pawpal_system import PRIORITY_RANK, RECURRENCE_DAYS, Owner, Pet, Scheduler, Task
 
 MODEL = "gemini-3.8-flash"    # override with PAWPAL_MODEL in .env
+# Tried in order when the model is overloaded or out of quota (the model in use
+# is skipped). Override with PAWPAL_FALLBACK_MODELS, comma-separated, in .env.
+FALLBACK_MODELS = ["gemini-3.6-flash", "gemini-3.8-flash"]
 MAX_MODEL_TURNS = 6
 MAX_OUTPUT_TOKENS = 8192
 API_TIMEOUT_SECONDS = 90
-API_ATTEMPTS = 3              # the SDK retries rate limits and server errors
+# The SDK retries rate limits and server errors, waiting about 2s, then 4s
+# (plus a little randomness), before the agent falls back to another model.
+API_ATTEMPTS = 3
+API_RETRY_FIRST_WAIT_SECONDS = 2.0
+API_RETRY_MAX_WAIT_SECONDS = 10.0
+# Errors that mean "busy or out of quota, try later or elsewhere".
+TEMPORARY_ERROR_CODES = {429, 500, 502, 503, 504}
 
 # Guardrail limits
 MAX_REQUEST_CHARS = 2000
@@ -62,7 +71,9 @@ You are PawPal+, a pet care planning assistant. You turn the owner's request \
 into care tasks for their existing pets and make sure the resulting daily plan works.
 
 How to work:
-1. Read the current pets, tasks, and time budget in the request.
+1. Read the current pets, tasks, and time budget in the request. Each task says \
+when it's next due. Only tasks due today (or overdue) go into today's plan, so a \
+task due on a later date being left out of the plan is expected, not a problem.
 2. Use add_task, edit_task, and remove_task to make the changes the request needs. \
 Only use the pet names listed. Don't duplicate a task that already exists; edit it instead.
 3. Call build_and_check_plan to see the schedule the PawPal+ scheduler produces.
@@ -232,7 +243,11 @@ def create_client(env_file: str | Path | None = ENV_FILE) -> Any:
         api_key=api_key,
         http_options=types.HttpOptions(
             timeout=API_TIMEOUT_SECONDS * 1000,  # milliseconds
-            retry_options=types.HttpRetryOptions(attempts=API_ATTEMPTS),
+            retry_options=types.HttpRetryOptions(
+                attempts=API_ATTEMPTS,
+                initial_delay=API_RETRY_FIRST_WAIT_SECONDS,
+                max_delay=API_RETRY_MAX_WAIT_SECONDS,
+            ),
         ),
     )
 
@@ -248,12 +263,37 @@ class GeminiBackend:
     REFUSAL_REASONS = {"SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII",
                        "RECITATION", "MODEL_ARMOR"}
 
-    def __init__(self, client: Any, model: str | None = None):
+    def __init__(self, client: Any, model: str | None = None,
+                 fallback_models: list[str] | None = None):
         self.client = client
-        self.model = model or os.environ.get("PAWPAL_MODEL", "").strip() or MODEL
+        primary = model or os.environ.get("PAWPAL_MODEL", "").strip() or MODEL
+        if fallback_models is None:
+            configured = os.environ.get("PAWPAL_FALLBACK_MODELS", "").strip()
+            fallback_models = configured.split(",") if configured else FALLBACK_MODELS
+        # Primary first, then each fallback once.
+        self.models = list(dict.fromkeys(
+            m.strip() for m in [primary, *fallback_models] if m.strip()))
+        self.model = self.models[0]
         self.history: list[Any] = []
         self.config: Any = None
         self._our_ids: set[str] = set()   # ids we made up for calls that had none
+
+    def is_temporary_error(self, exc: Exception) -> bool:
+        """True for "busy" or "out of quota" errors that another model may not have."""
+        try:
+            from google.genai import errors as genai_errors
+        except ImportError:
+            return False
+        return isinstance(exc, genai_errors.APIError) and exc.code in TEMPORARY_ERROR_CODES
+
+    def fall_back(self) -> bool:
+        """Switch to the next model in the list. Stays on it for later requests,
+        since a busy model usually stays busy for a while. False if none is left."""
+        position = self.models.index(self.model)
+        if position + 1 >= len(self.models):
+            return False
+        self.model = self.models[position + 1]
+        return True
 
     def start(self, system_prompt: str, tools: list[dict[str, Any]]) -> None:
         """Begin a new conversation."""
@@ -377,6 +417,9 @@ def describe_api_error(exc: Exception) -> str:
         if code == 429:
             return ("You've hit Gemini's rate limit or free-tier quota. "
                     "Wait a minute and try again.")
+        if code == 503:
+            return ("Gemini is in high demand right now and couldn't take the request. "
+                    "Wait a few minutes and try again.")
         if code >= 500:
             return "Gemini's service is having trouble right now. Try again in a few minutes."
     if httpx2 is not None:
@@ -397,6 +440,15 @@ def describe_api_error(exc: Exception) -> str:
 
 class ToolError(Exception):
     """A tool call the agent made could not be carried out; sent back to the model."""
+
+
+class _StartOver(Exception):
+    """The model was unavailable and the backend switched models: retry from the start."""
+
+    def __init__(self, old_model: str, reason: str):
+        super().__init__(reason)
+        self.old_model = old_model
+        self.reason = reason
 
 
 @dataclass
@@ -460,6 +512,7 @@ class AgentResult:
     model_turns: int
     trace: list[str] = field(default_factory=list)  # step-by-step log of the run
     run_id: str = ""
+    model: str = ""                  # the model that produced this result
 
     @property
     def passed(self) -> bool:
@@ -495,8 +548,22 @@ class PlanningAgent:
             return self._reject(f"That request is too long ({len(request)} characters). "
                                 f"Please keep it under {MAX_REQUEST_CHARS}.")
 
-        logger.info("[run %s] Model: %s", self.run_id, getattr(self.backend, "model", "?"))
         snapshot = self._snapshot()
+        while True:
+            try:
+                return self._run_once(request, snapshot)
+            except _StartOver as retry:
+                # Start over on the fallback model rather than continuing a conversation
+                # another model began: its hidden reasoning data belongs to that model.
+                self._restore(snapshot)
+                self._log(f"{retry.old_model} is unavailable ({retry.reason}); undid this "
+                          f"attempt's changes and starting over on {self.backend.model}",
+                          logging.WARNING)
+
+    def _run_once(self, request: str, snapshot: list[tuple[Pet, list[Task]]]) -> AgentResult:
+        """One attempt at the request, on the backend's current model."""
+        self.tasks_added = 0
+        self._log(f"Model: {getattr(self.backend, 'model', '?')}")
         self.backend.start(SYSTEM_PROMPT, TOOLS)
         next_text: str | None = f"{self.describe_owner()}\n\nOwner's request: {request}"
         next_results: list[ToolResult] | None = None
@@ -508,6 +575,9 @@ class PlanningAgent:
             except Exception as exc:  # any failure reaching the model ends the run safely
                 self._log(f"Turn {turn}: model call failed: {type(exc).__name__}: {exc}",
                           logging.ERROR, exc_info=True)
+                old_model = getattr(self.backend, "model", "?")
+                if self._switch_to_fallback(exc):
+                    raise _StartOver(old_model, describe_api_error(exc)) from exc
                 self._restore(snapshot)
                 self._log("Undid all changes from this run")
                 return self._finish(
@@ -560,11 +630,20 @@ class PlanningAgent:
         level = logging.INFO if status == "passed" else logging.WARNING
         self._log(f"Finished: {status} after {turns} model turn(s), "
                   f"{check.minutes_used}/{check.available_minutes} min planned", level)
-        return AgentResult(status, summary, check, turns, list(self.trace), self.run_id)
+        return AgentResult(status, summary, check, turns, list(self.trace), self.run_id,
+                           getattr(self.backend, "model", ""))
 
     def _reject(self, reason: str) -> AgentResult:
         self._log(f"Rejected request: {reason}", logging.WARNING)
-        return AgentResult("rejected", reason, None, 0, list(self.trace), self.run_id)
+        return AgentResult("rejected", reason, None, 0, list(self.trace), self.run_id,
+                           getattr(self.backend, "model", ""))
+
+    def _switch_to_fallback(self, exc: Exception) -> bool:
+        """For a temporary error (overloaded, out of quota), move the backend to its
+        next model. Returns False if the error isn't temporary or no model is left."""
+        is_temporary = getattr(self.backend, "is_temporary_error", None)
+        fall_back = getattr(self.backend, "fall_back", None)
+        return bool(is_temporary and fall_back and is_temporary(exc) and fall_back())
 
     # ---- tools ------------------------------------------------------------
 
@@ -642,7 +721,9 @@ class PlanningAgent:
 
     def describe_owner(self) -> str:
         """The owner's current state, given to the model at the start of a run."""
+        today = self.today or date.today()
         lines = [f"Owner: {self.owner.name}",
+                 f"Today: {today:%A %B %d, %Y}",
                  f"Time available today: {self.owner.available_minutes} minutes"]
         if self.owner.preferences:
             lines.append(f"Preferences: {', '.join(self.owner.preferences)}")
@@ -655,8 +736,18 @@ class PlanningAgent:
                 lines.append("  (no tasks yet)")
             for t in open_tasks:
                 lines.append(f"  - {t.description}: {t.duration_minutes} min, "
-                             f"{t.priority} priority, {t.time or 'anytime'}, {t.frequency}")
+                             f"{t.priority} priority, {t.time or 'anytime'}, {t.frequency}, "
+                             f"{self._due_text(t)}")
         return "\n".join(lines)
+
+    def _due_text(self, task: Task) -> str:
+        """When a task is due, in words the model can't misread (full date with year)."""
+        today = self.today or date.today()
+        if task.due_date is None or task.due_date == today:
+            return "due today"
+        if task.due_date < today:
+            return f"overdue since {task.due_date:%A %B %d, %Y} (due today)"
+        return f"next due {task.due_date:%A %B %d, %Y} (not in today's plan)"
 
     def _find_pet(self, name: str) -> Pet:
         for pet in self.owner.pets:
